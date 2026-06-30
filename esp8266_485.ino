@@ -3,7 +3,7 @@
  * 将RS485总线上的0xBB协议帧桥接到MQTT云平台
  *
  * 引脚: TX(GPIO1)→MAX485 DI, RX(GPIO3)←MAX485 RO
- *       IO0(GPIO0)→MAX485 DE+RE, IO2(GPIO2)→板载LED
+ *       IO2(GPIO2)→板载LED
  *
  * 开发板: NodeMCU 1.0 (ESP-12E Module)
  *****************************************************/
@@ -297,6 +297,21 @@ uint16_t hexStringToBytes(const char* hexStr, unsigned int hexLen,
     return byteLen;
 }
 
+// 带空格分隔的Hex字符串转字节 (如 "04 D5 CF CD 32 28 D2 FB" → 8字节)
+uint16_t hexSpacedToBytes(const char* hexStr, uint8_t* outBuf, uint16_t outMax) {
+    uint16_t byteLen = 0;
+    const char* p = hexStr;
+    while (*p && byteLen < outMax) {
+        // 跳过空格
+        while (*p == ' ') p++;
+        if (!*p) break;
+        if (!isxdigit(p[0]) || !isxdigit(p[1])) return 0;
+        outBuf[byteLen++] = (hexCharToNibble(p[0]) << 4) | hexCharToNibble(p[1]);
+        p += 2;
+    }
+    return byteLen;
+}
+
 static char globalHexStr[MAX_FRAME_LEN * 2 + 1];
 
 // ============================================================
@@ -332,9 +347,11 @@ void processRS485Data() {
                 continue;
             }
 
-            // 第3个字节为长度字段，计算预期帧长
-            if (rxIndex == 3) {
-                expectedFrameLen = (uint16_t)byte + 2;
+            // 第3个字节为长度低字节，第4个字节高4bit=0xF预留，低4bit=偏移量
+            // 数据长度 = byte[2] + 偏移量*256，帧总长 = 数据长度 + 2(帧头)
+            if (rxIndex == 4) {
+                uint16_t dataLen = (uint16_t)rxBuffer[2] | (((uint16_t)rxBuffer[3] & 0x0F) << 8);
+                expectedFrameLen = dataLen + 2;
                 if (expectedFrameLen < 4 || expectedFrameLen > MAX_FRAME_LEN) {
                     frameReceiving = false;
                     rxIndex = 0;
@@ -369,6 +386,200 @@ void processRS485Data() {
 }
 
 // ============================================================
+//  JSON 转换: 二进制帧 → JSON (上报用)
+//  帧格式: BB BB len offset seq mode[2] src[8] dst[8] enc dataCode data... crc[2]
+//  输出JSON: {"target":"..","source":"..","mode":"..","num":"..","control":XX,"func":[...],"crc":".."}
+// ============================================================
+#ifdef PROTOCOL_JSON
+
+// 将字节数组格式化为带空格的Hex字符串 (如 "04 D5 CF CD 32 28 D2 FB")
+void bytesToHexSpaced(const uint8_t* data, uint16_t len, char* out, uint16_t outMax) {
+    uint16_t pos = 0;
+    for (uint16_t i = 0; i < len && pos + 3 <= outMax; i++) {
+        if (i > 0) out[pos++] = ' ';
+        out[pos++] = "0123456789ABCDEF"[data[i] >> 4];
+        out[pos++] = "0123456789ABCDEF"[data[i] & 0x0F];
+    }
+    out[pos] = '\0';
+}
+
+void frameToJson(const uint8_t* data, uint16_t len, char* jsonOut, uint16_t jsonMax) {
+    if (len < 28) {
+        snprintf(jsonOut, jsonMax, "{}");
+        return;
+    }
+
+    uint16_t dataCode = data[25];
+
+    // 各字段 → 带空格Hex字符串
+    char targetStr[24];  bytesToHexSpaced(data + 16, 8, targetStr, sizeof(targetStr));
+    char sourceStr[24];  bytesToHexSpaced(data + 8,  8, sourceStr, sizeof(sourceStr));
+    char modeStr[6];     bytesToHexSpaced(data + 6,  2, modeStr,   sizeof(modeStr));
+    char numStr[6];      bytesToHexSpaced(data + 4,  2, numStr,    sizeof(numStr));
+    char crcStr[6];      bytesToHexSpaced(data + len - 2, 2, crcStr, sizeof(crcStr));
+
+    // 构建 func 数组
+    // 数据区: funcCount | funcId | dataType | chCount | ch1_id | ch1_val | ch2_id | ch2_val | ...
+    // 每个通道占用2字节: 通道号 + 通道值
+    String funcJson = "[";
+    uint16_t pos = 26;
+
+    if (pos >= len - 2) {
+        funcJson += "]";
+    } else {
+        uint8_t funcCount = data[pos++];  // 功能数量
+
+        for (uint8_t fc = 0; fc < funcCount && pos + 3 <= len - 2; fc++) {
+            uint8_t funcId   = data[pos++];
+            uint8_t dataType = data[pos++];
+            uint8_t chCount  = data[pos++];
+
+            if (pos + chCount * 2 > len - 2) break;
+
+            if (fc > 0) funcJson += ",";
+            funcJson += "{\"funcId\":";
+            funcJson += funcId;
+            funcJson += ",\"dataType\":";
+            funcJson += dataType;
+            funcJson += ",\"value\":[";
+
+            for (uint8_t c = 0; c < chCount; c++) {
+                if (c > 0) funcJson += ",";
+                uint8_t chId = data[pos++];
+                uint8_t chVal = data[pos++];
+                char chKey[3];
+                sprintf(chKey, "%02X", chId);
+                funcJson += "{\"ch\":\"";
+                funcJson += chKey;
+                funcJson += "\",\"val\":";
+                funcJson += chVal;
+                funcJson += "}";
+            }
+            funcJson += "]}";  // 关 value 数组 和 func 对象
+        }
+        funcJson += "]";
+    }
+
+    snprintf(jsonOut, jsonMax,
+        "{\"target\":\"%s\","
+        "\"source\":\"%s\","
+        "\"mode\":\"%s\","
+        "\"num\":\"%s\","
+        "\"control\":%d,"
+        "\"func\":%s,"
+        "\"crc\":\"%s\"}",
+        targetStr, sourceStr, modeStr, numStr,
+        dataCode, funcJson.c_str(), crcStr);
+}
+#endif
+
+// ============================================================
+//  JSON 转换: JSON → 二进制帧 (下发用)
+//  输入JSON: {"target":"..","source":"..","mode":"..","num":"..","control":XX,"func":[...],"crc":".."}
+//  输出帧:   BB BB len offset seq mode[2] src[8] dst[8] 0x00 dataCode data... crc[2]
+// ============================================================
+#ifdef PROTOCOL_JSON
+uint16_t jsonToFrame(const char* json, uint8_t* frameOut, uint16_t frameMax) {
+    StaticJsonDocument<1024> doc;
+    DeserializationError err = deserializeJson(doc, json);
+    if (err) return 0;
+
+    const char* target = doc["target"] | "";
+    const char* source = doc["source"] | "";
+    const char* mode   = doc["mode"]   | "";
+    const char* num    = doc["num"]    | "";
+    int control = doc["control"] | -1;
+    const char* crc    = doc["crc"]    | "";
+
+    // target/source: 8字节带空格 = 23字符 ("00 00 00 00 00 00 00 02")
+    // mode/num/crc: 2字节带空格 = 5字符 ("9A 08" / "00 0A" / "4E FC")
+    if (strlen(target) < 23 || strlen(source) < 23 || strlen(mode) < 5 || strlen(num) < 5 || control < 0 || strlen(crc) < 5)
+        return 0;
+
+    uint16_t pos = 0;
+
+    // 帧头
+    frameOut[pos++] = 0xBB;
+    frameOut[pos++] = 0xBB;
+
+    // 长度占位 (后面回填)
+    uint16_t lenPos = pos;
+    pos += 2;
+
+    // 序列号 (2字节) - "00 0A" → 0x00,0x0A
+    uint8_t numBuf[2];
+    if (hexSpacedToBytes(num, numBuf, 2) != 2) return 0;
+    frameOut[pos++] = numBuf[0];
+    frameOut[pos++] = numBuf[1];
+
+    // 模块型号+版本 (2字节) - "9A 08" → 0x9A,0x08
+    uint8_t modeBuf[2];
+    if (hexSpacedToBytes(mode, modeBuf, 2) != 2) return 0;
+    frameOut[pos++] = modeBuf[0];
+    frameOut[pos++] = modeBuf[1];
+
+    // 源地址 (8字节) - "04 D5 CF CD 32 28 D2 FB" → 8字节
+    uint8_t srcBuf[8];
+    if (hexSpacedToBytes(source, srcBuf, 8) != 8) return 0;
+    memcpy(frameOut + pos, srcBuf, 8); pos += 8;
+
+    // 目标地址 (8字节) - "00 00 00 00 00 00 00 02" → 8字节
+    uint8_t dstBuf[8];
+    if (hexSpacedToBytes(target, dstBuf, 8) != 8) return 0;
+    memcpy(frameOut + pos, dstBuf, 8); pos += 8;
+
+    // 加密类型 (固定0)
+    frameOut[pos++] = 0x00;
+
+    // 数据码
+    frameOut[pos++] = (uint8_t)control;
+
+    // func 数据区: funcCount | funcId | dataType | chCount | ch1_id | ch1_val | ...
+    // 每个通道占用2字节: 通道号 + 通道值
+    uint8_t funcCountPos = pos++;  // 功能数量占位，后面回填
+    uint8_t funcCount = 0;
+
+    JsonArray func = doc["func"].as<JsonArray>();
+    for (JsonObject f : func) {
+        int funcId   = f["funcId"]   | 0;
+        int dataType = f["dataType"] | 1;
+        frameOut[pos++] = (uint8_t)funcId;
+        frameOut[pos++] = (uint8_t)dataType;
+
+        // 通道数量占位，后面回填
+        uint8_t chCountPos = pos++;
+        uint8_t chCount = 0;
+
+        JsonArray val = f["value"].as<JsonArray>();
+        for (JsonObject ch : val) {
+            const char* chStr = ch["ch"] | "00";
+            uint8_t chId = (uint8_t)strtoul(chStr, NULL, 16);
+            int chVal = ch["val"] | 0;
+            frameOut[pos++] = chId;                     // 通道号
+            frameOut[pos++] = (uint8_t)(chVal & 0xFF);  // 通道值
+            chCount++;
+        }
+        frameOut[chCountPos] = chCount;
+        funcCount++;
+    }
+    frameOut[funcCountPos] = funcCount;
+
+    // CRC (2字节) - "4E FC" → 0x4E,0xFC
+    uint8_t crcBuf[2];
+    if (hexSpacedToBytes(crc, crcBuf, 2) != 2) return 0;
+    frameOut[pos++] = crcBuf[0];
+    frameOut[pos++] = crcBuf[1];
+
+    // 回填长度: byte[2]=数据长度低字节, byte[3]高4bit=0xF预留, 低4bit=偏移量
+    uint16_t dataLen = pos - 2;
+    frameOut[lenPos] = (uint8_t)(dataLen & 0xFF);
+    frameOut[lenPos + 1] = 0xF0 | (uint8_t)((dataLen >> 8) & 0x0F);
+
+    return pos;
+}
+#endif
+
+// ============================================================
 //  发布帧到MQTT
 // ============================================================
 void publishFrameToMQTT(const uint8_t* data, uint16_t len) {
@@ -385,8 +596,15 @@ void publishFrameToMQTT(const uint8_t* data, uint16_t len) {
         }
     }
 
+    bool success;
+#ifdef PROTOCOL_JSON
+    char jsonBuf[1024];
+    frameToJson(data, len, jsonBuf, sizeof(jsonBuf));
+    success = mqttClient.publish(TOPIC_UP, jsonBuf);
+#else
     bytesToHexString(data, len, globalHexStr);
-    bool success = mqttClient.publish(TOPIC_UP, globalHexStr);
+    success = mqttClient.publish(TOPIC_UP, globalHexStr);
+#endif
 
     if (success) {
         DEBUG_PRINT("[SENT OK] Len=");
@@ -406,7 +624,20 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     uint8_t frameData[MAX_FRAME_LEN];
     uint16_t frameLen = 0;
 
-    // 判断是否为Hex字符串
+#ifdef PROTOCOL_JSON
+    // JSON模式: 将JSON转为二进制帧
+    char jsonBuf[1024];
+    if (length >= sizeof(jsonBuf)) length = sizeof(jsonBuf) - 1;
+    memcpy(jsonBuf, payload, length);
+    jsonBuf[length] = '\0';
+
+    frameLen = jsonToFrame(jsonBuf, frameData, MAX_FRAME_LEN);
+    if (frameLen == 0) {
+        DEBUG_PRINTLN("[ERROR] JSON parse failed");
+        return;
+    }
+#else
+    // 透传模式: Hex字符串转二进制
     bool isHex = (length >= 4);
     if (isHex) {
         for (unsigned int i = 0; i < length; i++) {
@@ -435,6 +666,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
         DEBUG_PRINTLN("[ERROR] Len mismatch");
         return;
     }
+#endif
 
     DEBUG_PRINT("[DOWN] Forward, len=");
     DEBUG_PRINTLN(frameLen);
