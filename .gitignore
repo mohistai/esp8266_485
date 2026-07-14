@@ -52,4 +52,5 @@ Mkfile.old
 dkms.conf
 
 .vs
+doc
 unpacked_protocol/
